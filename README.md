@@ -7,7 +7,7 @@
 - **Encrypted Vault & File Attachments:** Store credentials, notes, and encrypted files (PDFs, photos, documents, and keys up to 10 MB) with inline image/text preview, export, and Android Share-to-OurSafe import.
 - **Shared & Personal Scopes:** Keep items synced with your partner or mark them as Personal to store strictly on your own device.
 - **PIN & Optional Fingerprint Lock:** Protected by a default 6-digit vault PIN with progressive brute-force lockout, optional Android biometric/fingerprint unlock, and automatic locking when backgrounded.
-- **Intuitive Home Wi-Fi Pairing:** Pair phones directly over your shared home Wi-Fi by scanning a pairing QR code or entering a short-lived 6-digit pairing PIN (with HMAC-SHA256 challenge-response and PBKDF2-encrypted key exchange).
+- **Post-Quantum Home Wi-Fi Pairing:** Pair phones directly over your shared home Wi-Fi by scanning a pairing QR code or entering a short-lived 6-digit pairing PIN, protected by a **NIST FIPS 203 ML-KEM-1024** post-quantum key exchange combined with PBKDF2-HMAC-SHA256, HKDF-SHA256, and mutual transcript authentication.
 - **Paired Device Management:** Inspect all paired devices, compare mutual safety fingerprints, refresh encryption keys, or revoke access on demand.
 - **Pro-Grade Automatic & On-Demand Sync:**
   - Automatically syncs over Home Wi-Fi when both unlocked phones discover each other, after saving/editing/deleting shared items (debounced), on Wi-Fi reconnect, and via a lightweight drift check.
@@ -17,7 +17,7 @@
 ## Security & Privacy
 
 - **Zero Cloud & Zero Accounts:** All data stays locally on your phones and transfers strictly over private LAN, Bluetooth, or QR codes.
-- **Encryption at Rest:** Titles, usernames, secrets, notes, paired device records, sync keys, and attached files are encrypted using AES-256-GCM backed by the Android Keystore.
+- **Post-Quantum Hardened Cryptography:** Vault storage and cross-device sync use 256-bit symmetric cryptography (**AES-256-GCM**, **HMAC-SHA256**, **SHA-256**, **PBKDF2-HMAC-SHA256**) backed by the Android Keystore, and Wi-Fi PIN pairing is wrapped in an ephemeral **NIST FIPS 203 ML-KEM-1024** handshake to block offline PIN brute-forcing and harvest-now-decrypt-later attacks.
 - **Backup Isolation:** Cloud backup and Android device-to-device transfer rules explicitly exclude all vault databases, preferences, and encrypted files.
 - **Clipboard & Share Hygiene:** Copied secrets are flagged as sensitive on Android 13+, and incoming share intents only accept `content://` URIs.
 

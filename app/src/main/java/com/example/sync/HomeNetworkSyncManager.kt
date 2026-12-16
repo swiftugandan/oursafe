@@ -9,6 +9,7 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import com.example.security.PostQuantumPairingCrypto
 import com.example.security.VaultCryptoManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -88,6 +89,7 @@ class HomeNetworkSyncManager(
     private val cryptoManager: VaultCryptoManager
 ) {
     private val syncProtocolV2 = SyncProtocolV2(cryptoManager)
+    private val pqPairingCrypto = PostQuantumPairingCrypto()
     private val nsdManager: NsdManager? =
         context.getSystemService(Context.NSD_SERVICE) as? NsdManager
     private val wifiManager: WifiManager? =
@@ -428,6 +430,20 @@ class HomeNetworkSyncManager(
             return
         }
 
+        // Strict downgrade resistance: require post-quantum ML-KEM-1024 v2 pairing
+        val protocolVersion = hello.optInt("v", 1)
+        val requestedKem = hello.optString("kem").trim()
+        if (protocolVersion < PostQuantumPairingCrypto.PROTOCOL_VERSION ||
+            requestedKem != PostQuantumPairingCrypto.KEM_ALGORITHM_ID
+        ) {
+            sendPairRejected(
+                writer = writer,
+                reason = "Update both phones to use post-quantum ML-KEM-1024 Wi-Fi pairing.",
+                attemptsLeft = activeSession.remainingAttempts
+            )
+            return
+        }
+
         val clientNonce = hello.optString("clientNonce").trim()
         if (clientNonce.length !in 12..64) {
             sendPairRejected(writer, "Invalid pairing handshake request.", activeSession.remainingAttempts)
@@ -439,13 +455,18 @@ class HomeNetworkSyncManager(
         val joinerInitials = hello.optString("ownerInitials", "SM").trim().take(2).ifBlank { "SM" }
         val joinerDeviceName = hello.optString("deviceName", "Partner's Phone").trim().take(40).ifBlank { "Partner's Phone" }
 
-        _state.update { it.copy(isPairingInProgress = true, statusMessage = "Verifying pairing PIN with $joinerOwnerName…") }
+        _state.update { it.copy(isPairingInProgress = true, statusMessage = "Running ML-KEM-1024 handshake with $joinerOwnerName…") }
 
+        val hostKemKeyPair = withContext(Dispatchers.Default) {
+            pqPairingCrypto.generateEphemeralKeyPair()
+        }
         val hostNonce = cryptoManager.generateRandomBytesBase64(16)
         writer.println(
             JSONObject().apply {
-                put("v", 1)
+                put("v", PostQuantumPairingCrypto.PROTOCOL_VERSION)
                 put("type", TYPE_PAIR_CHALLENGE)
+                put("kem", PostQuantumPairingCrypto.KEM_ALGORITHM_ID)
+                put("kemEk", hostKemKeyPair.encapsulationKeyBase64)
                 put("salt", activeSession.saltBase64)
                 put("hostNonce", hostNonce)
                 put("hostDeviceId", hostIdentity.deviceId)
@@ -458,65 +479,109 @@ class HomeNetworkSyncManager(
 
         val authLine = readBoundedLine(reader, MAX_PAIRING_LINE_CHARS)?.trim()
         val authJson = authLine?.let { runCatching { JSONObject(it) }.getOrNull() }
-        if (authJson?.optString("type") != TYPE_PAIR_AUTH) {
+        if (authJson?.optString("type") != TYPE_PAIR_AUTH ||
+            authJson.optInt("v", 1) < PostQuantumPairingCrypto.PROTOCOL_VERSION
+        ) {
             _state.update { it.copy(isPairingInProgress = false) }
             sendPairRejected(writer, "Pairing canceled before PIN confirmation.", activeSession.remainingAttempts)
             return
         }
 
+        val kemCtBase64 = authJson.optString("kemCt").trim()
         val clientProof = authJson.optString("proof").trim()
-        val ephemeralKey = withContext(Dispatchers.Default) {
-            cryptoManager.deriveEphemeralPairingKey(activeSession.pairingPin, activeSession.saltBase64)
-        }
-        val transcript = buildPairingTranscript(hostNonce, clientNonce, hostIdentity.deviceId)
-        val expectedProof = cryptoManager.computePairingProof(ephemeralKey, transcript)
-        val pinMatches = cryptoManager.constantTimeEqualsBase64(clientProof, expectedProof)
-
-        if (!pinMatches) {
-            val attemptsLeft = synchronized(pairingLock) {
-                val current = _state.value.pairingSession
-                val left = ((current?.remainingAttempts ?: 1) - 1).coerceAtLeast(0)
-                _state.update {
-                    it.copy(
-                        isPairingInProgress = false,
-                        pairingSession = if (left > 0) current?.copy(remainingAttempts = left) else createFreshPairingSession(),
-                        lastError = if (left > 0) {
-                            "Wrong pairing PIN entered ($left ${if (left == 1) "try" else "tries"} left)"
-                        } else {
-                            "Too many wrong PIN tries — generated a new pairing code"
-                        }
-                    )
-                }
-                left
-            }
-            sendPairRejected(
-                writer = writer,
-                reason = if (attemptsLeft > 0) {
-                    "Wrong pairing PIN ($attemptsLeft ${if (attemptsLeft == 1) "try" else "tries"} left)"
-                } else {
-                    "Too many wrong tries. Check your partner's phone for the new PIN."
-                },
-                attemptsLeft = attemptsLeft
-            )
+        if (kemCtBase64.isBlank() || clientProof.isBlank()) {
+            _state.update { it.copy(isPairingInProgress = false) }
+            sendPairRejected(writer, "Incomplete post-quantum pairing confirmation.", activeSession.remainingAttempts)
             return
         }
 
-        // PIN verified! Transfer the vault pairing invite encrypted under the ephemeral key with transcript AAD.
-        val inviteEnvelope = pairingInviteProvider()
-        val encryptedInvite = cryptoManager.encryptWithSyncKey(
-            plaintext = inviteEnvelope,
-            syncKeyBase64 = ephemeralKey,
-            associatedData = transcript
+        val kemSharedSecret = runCatching {
+            withContext(Dispatchers.Default) {
+                pqPairingCrypto.decapsulate(hostKemKeyPair.privateKey, kemCtBase64)
+            }
+        }.getOrElse {
+            _state.update { it.copy(isPairingInProgress = false) }
+            sendPairRejected(writer, "Invalid post-quantum key encapsulation.", activeSession.remainingAttempts)
+            return
+        }
+
+        val pinKey = withContext(Dispatchers.Default) {
+            cryptoManager.deriveEphemeralPairingKey(activeSession.pairingPin, activeSession.saltBase64)
+        }
+        val transcriptHash = pqPairingCrypto.computeTranscriptHash(
+            hostDeviceId = hostIdentity.deviceId,
+            hostNonce = hostNonce,
+            clientNonce = clientNonce,
+            saltBase64 = activeSession.saltBase64,
+            kemEkBase64 = hostKemKeyPair.encapsulationKeyBase64,
+            kemCtBase64 = kemCtBase64
         )
-        writer.println(
-            JSONObject().apply {
-                put("v", 1)
-                put("type", TYPE_PAIR_GRANTED)
-                put("iv", encryptedInvite.ivBase64)
-                put("ct", encryptedInvite.ciphertextBase64)
-            }.toString()
-        )
-        writer.flush()
+
+        val sessionKeys = try {
+            pqPairingCrypto.derivePairingSessionKeys(
+                kemSharedSecret = kemSharedSecret,
+                pinKeyBase64 = pinKey,
+                transcriptHash = transcriptHash
+            )
+        } finally {
+            kemSharedSecret.fill(0)
+        }
+
+        try {
+            val expectedClientProof = pqPairingCrypto.computeMacBase64(sessionKeys.clientMacKey, transcriptHash)
+            val pinMatches = cryptoManager.constantTimeEqualsBase64(clientProof, expectedClientProof)
+
+            if (!pinMatches) {
+                val attemptsLeft = synchronized(pairingLock) {
+                    val current = _state.value.pairingSession
+                    val left = ((current?.remainingAttempts ?: 1) - 1).coerceAtLeast(0)
+                    _state.update {
+                        it.copy(
+                            isPairingInProgress = false,
+                            pairingSession = if (left > 0) current?.copy(remainingAttempts = left) else createFreshPairingSession(),
+                            lastError = if (left > 0) {
+                                "Wrong pairing PIN entered ($left ${if (left == 1) "try" else "tries"} left)"
+                            } else {
+                                "Too many wrong PIN tries — generated a new pairing code"
+                            }
+                        )
+                    }
+                    left
+                }
+                sendPairRejected(
+                    writer = writer,
+                    reason = if (attemptsLeft > 0) {
+                        "Wrong pairing PIN ($attemptsLeft ${if (attemptsLeft == 1) "try" else "tries"} left)"
+                    } else {
+                        "Too many wrong tries. Check your partner's phone for the new PIN."
+                    },
+                    attemptsLeft = attemptsLeft
+                )
+                return
+            }
+
+            // PIN + ML-KEM-1024 verified! Send server mutual-auth proof + AEAD-encrypted vault invite.
+            val inviteEnvelope = pairingInviteProvider()
+            val serverProof = pqPairingCrypto.computeMacBase64(sessionKeys.serverMacKey, transcriptHash)
+            val encryptedInvite = cryptoManager.encryptWithSyncKey(
+                plaintext = inviteEnvelope,
+                syncKeyBase64 = sessionKeys.aeadKeyBase64,
+                associatedData = sessionKeys.transcriptHashHex
+            )
+            writer.println(
+                JSONObject().apply {
+                    put("v", PostQuantumPairingCrypto.PROTOCOL_VERSION)
+                    put("type", TYPE_PAIR_GRANTED)
+                    put("kem", PostQuantumPairingCrypto.KEM_ALGORITHM_ID)
+                    put("serverProof", serverProof)
+                    put("iv", encryptedInvite.ivBase64)
+                    put("ct", encryptedInvite.ciphertextBase64)
+                }.toString()
+            )
+            writer.flush()
+        } finally {
+            sessionKeys.wipe()
+        }
 
         synchronized(pairingLock) {
             _state.update {
@@ -525,7 +590,7 @@ class HomeNetworkSyncManager(
                     pairingSession = null,
                     lastPairedPartnerName = joinerOwnerName,
                     lastError = null,
-                    statusMessage = "Paired securely with $joinerOwnerName over home Wi-Fi"
+                    statusMessage = "Paired securely (ML-KEM-1024) with $joinerOwnerName"
                 )
             }
         }
@@ -535,7 +600,7 @@ class HomeNetworkSyncManager(
     private fun sendPairRejected(writer: PrintWriter, reason: String, attemptsLeft: Int) {
         writer.println(
             JSONObject().apply {
-                put("v", 1)
+                put("v", PostQuantumPairingCrypto.PROTOCOL_VERSION)
                 put("type", TYPE_PAIR_REJECTED)
                 put("reason", reason)
                 put("attemptsLeft", attemptsLeft)
@@ -546,7 +611,8 @@ class HomeNetworkSyncManager(
 
     /**
      * Connects to a host phone on the same private home Wi-Fi and completes the
-     * 6-digit PIN challenge-response handshake to receive the encrypted pairing invite.
+     * post-quantum **NIST FIPS 203 ML-KEM-1024** + 6-digit PIN mutually-authenticated
+     * handshake to receive the encrypted pairing invite.
      */
     suspend fun pairWithHostUsingPin(
         hostAddress: String,
@@ -571,7 +637,7 @@ class HomeNetworkSyncManager(
                 it.copy(
                     isPairingInProgress = true,
                     lastError = null,
-                    statusMessage = "Connecting to partner on home Wi-Fi…"
+                    statusMessage = "Starting ML-KEM-1024 handshake on home Wi-Fi…"
                 )
             }
 
@@ -581,82 +647,24 @@ class HomeNetworkSyncManager(
                 val writer = PrintWriter(socket.getOutputStream(), true)
                 val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
 
-                val clientNonce = cryptoManager.generateRandomBytesBase64(16)
-                writer.println(
-                    JSONObject().apply {
-                        put("v", 1)
-                        put("type", TYPE_PAIR_HELLO)
-                        put("clientNonce", clientNonce)
-                        put("deviceId", localDeviceId)
-                        put("ownerName", localOwnerName)
-                        put("ownerInitials", localOwnerInitials)
-                        put("deviceName", localDeviceName)
-                    }.toString()
+                val decryptedInvite = executeJoinerPqPairing(
+                    reader = reader,
+                    writer = writer,
+                    cleanPin = cleanPin,
+                    localDeviceId = localDeviceId,
+                    localOwnerName = localOwnerName,
+                    localOwnerInitials = localOwnerInitials,
+                    localDeviceName = localDeviceName
                 )
-                writer.flush()
 
-                val challengeLine = readBoundedLine(reader, MAX_PAIRING_LINE_CHARS)?.trim()
-                    ?: error("Partner closed the connection before pairing started.")
-                val challenge = JSONObject(challengeLine)
-                if (challenge.optString("type") == TYPE_PAIR_REJECTED) {
-                    error(challenge.optString("reason", "Pairing request was declined."))
+                _state.update {
+                    it.copy(
+                        isPairingInProgress = false,
+                        lastError = null,
+                        statusMessage = "Paired securely (ML-KEM-1024) over home Wi-Fi"
+                    )
                 }
-                require(challenge.optString("type") == TYPE_PAIR_CHALLENGE) {
-                    "Unexpected response from partner's phone."
-                }
-
-                val salt = challenge.optString("salt")
-                val hostNonce = challenge.optString("hostNonce")
-                val hostDeviceId = challenge.optString("hostDeviceId")
-                require(salt.isNotBlank() && hostNonce.isNotBlank()) {
-                    "Incomplete pairing challenge from partner."
-                }
-
-                val ephemeralKey = withContext(Dispatchers.Default) {
-                    cryptoManager.deriveEphemeralPairingKey(cleanPin, salt)
-                }
-                val transcript = buildPairingTranscript(hostNonce, clientNonce, hostDeviceId)
-                val proof = cryptoManager.computePairingProof(ephemeralKey, transcript)
-
-                writer.println(
-                    JSONObject().apply {
-                        put("v", 1)
-                        put("type", TYPE_PAIR_AUTH)
-                        put("proof", proof)
-                    }.toString()
-                )
-                writer.flush()
-
-                val resultLine = readBoundedLine(reader, MAX_PAIRING_LINE_CHARS)?.trim()
-                    ?: error("Partner closed the connection while verifying the PIN.")
-                val resultJson = JSONObject(resultLine)
-                when (resultJson.optString("type")) {
-                    TYPE_PAIR_REJECTED -> {
-                        error(resultJson.optString("reason", "Wrong pairing PIN."))
-                    }
-                    TYPE_PAIR_GRANTED -> {
-                        val iv = resultJson.optString("iv")
-                        val ct = resultJson.optString("ct")
-                        val decryptedInvite = cryptoManager.decryptWithSyncKey(
-                            payload = VaultCryptoManager.EncryptedPayload(iv, ct),
-                            syncKeyBase64 = ephemeralKey,
-                            associatedData = transcript
-                        ) ?: cryptoManager.decryptWithSyncKey(
-                            payload = VaultCryptoManager.EncryptedPayload(iv, ct),
-                            syncKeyBase64 = ephemeralKey
-                        ) ?: error("Could not verify encrypted pairing response. Double-check the PIN.")
-
-                        _state.update {
-                            it.copy(
-                                isPairingInProgress = false,
-                                lastError = null,
-                                statusMessage = "Paired securely over home Wi-Fi"
-                            )
-                        }
-                        decryptedInvite
-                    }
-                    else -> error("Unexpected pairing reply from partner's phone.")
-                }
+                decryptedInvite
             }
         }.onFailure { err ->
             _state.update {
@@ -666,6 +674,142 @@ class HomeNetworkSyncManager(
                 )
             }
         }
+    }
+
+    internal suspend fun executeJoinerPqPairing(
+        reader: BufferedReader,
+        writer: PrintWriter,
+        cleanPin: String,
+        localDeviceId: String,
+        localOwnerName: String,
+        localOwnerInitials: String,
+        localDeviceName: String
+    ): String {
+        val clientNonce = cryptoManager.generateRandomBytesBase64(16)
+        writer.println(
+            JSONObject().apply {
+                put("v", PostQuantumPairingCrypto.PROTOCOL_VERSION)
+                put("type", TYPE_PAIR_HELLO)
+                put("kem", PostQuantumPairingCrypto.KEM_ALGORITHM_ID)
+                put("clientNonce", clientNonce)
+                put("deviceId", localDeviceId)
+                put("ownerName", localOwnerName)
+                put("ownerInitials", localOwnerInitials)
+                put("deviceName", localDeviceName)
+            }.toString()
+        )
+        writer.flush()
+
+        val challengeLine = readBoundedLine(reader, MAX_PAIRING_LINE_CHARS)?.trim()
+            ?: error("Partner closed the connection before pairing started.")
+        val challenge = JSONObject(challengeLine)
+        if (challenge.optString("type") == TYPE_PAIR_REJECTED) {
+            error(challenge.optString("reason", "Pairing request was declined."))
+        }
+        require(challenge.optString("type") == TYPE_PAIR_CHALLENGE) {
+            "Unexpected response from partner's phone."
+        }
+        require(
+            challenge.optInt("v", 1) >= PostQuantumPairingCrypto.PROTOCOL_VERSION &&
+                challenge.optString("kem") == PostQuantumPairingCrypto.KEM_ALGORITHM_ID
+        ) {
+            "Partner phone does not support post-quantum ML-KEM-1024 pairing. Please update both phones."
+        }
+
+        val salt = challenge.optString("salt")
+        val hostNonce = challenge.optString("hostNonce")
+        val hostDeviceId = challenge.optString("hostDeviceId")
+        val kemEkBase64 = challenge.optString("kemEk").trim()
+        require(salt.isNotBlank() && hostNonce.isNotBlank() && kemEkBase64.isNotBlank()) {
+            "Incomplete post-quantum pairing challenge from partner."
+        }
+
+        val encap = withContext(Dispatchers.Default) {
+            pqPairingCrypto.encapsulate(kemEkBase64)
+        }
+        val pinKey = withContext(Dispatchers.Default) {
+            cryptoManager.deriveEphemeralPairingKey(cleanPin, salt)
+        }
+        val transcriptHash = pqPairingCrypto.computeTranscriptHash(
+            hostDeviceId = hostDeviceId,
+            hostNonce = hostNonce,
+            clientNonce = clientNonce,
+            saltBase64 = salt,
+            kemEkBase64 = kemEkBase64,
+            kemCtBase64 = encap.ciphertextBase64
+        )
+        val sessionKeys = try {
+            pqPairingCrypto.derivePairingSessionKeys(
+                kemSharedSecret = encap.sharedSecret,
+                pinKeyBase64 = pinKey,
+                transcriptHash = transcriptHash
+            )
+        } finally {
+            encap.sharedSecret.fill(0)
+        }
+
+        return try {
+            val clientProof = pqPairingCrypto.computeMacBase64(sessionKeys.clientMacKey, transcriptHash)
+            writer.println(
+                JSONObject().apply {
+                    put("v", PostQuantumPairingCrypto.PROTOCOL_VERSION)
+                    put("type", TYPE_PAIR_AUTH)
+                    put("kem", PostQuantumPairingCrypto.KEM_ALGORITHM_ID)
+                    put("kemCt", encap.ciphertextBase64)
+                    put("proof", clientProof)
+                }.toString()
+            )
+            writer.flush()
+
+            val resultLine = readBoundedLine(reader, MAX_PAIRING_LINE_CHARS)?.trim()
+                ?: error("Partner closed the connection while verifying the PIN.")
+            val resultJson = JSONObject(resultLine)
+            when (resultJson.optString("type")) {
+                TYPE_PAIR_REJECTED -> {
+                    error(resultJson.optString("reason", "Wrong pairing PIN."))
+                }
+                TYPE_PAIR_GRANTED -> {
+                    val serverProof = resultJson.optString("serverProof").trim()
+                    val expectedServerProof = pqPairingCrypto.computeMacBase64(sessionKeys.serverMacKey, transcriptHash)
+                    require(cryptoManager.constantTimeEqualsBase64(serverProof, expectedServerProof)) {
+                        "Could not authenticate partner's post-quantum pairing proof."
+                    }
+
+                    val iv = resultJson.optString("iv")
+                    val ct = resultJson.optString("ct")
+                    cryptoManager.decryptWithSyncKey(
+                        payload = VaultCryptoManager.EncryptedPayload(iv, ct),
+                        syncKeyBase64 = sessionKeys.aeadKeyBase64,
+                        associatedData = sessionKeys.transcriptHashHex
+                    ) ?: error("Could not verify encrypted pairing response. Double-check the PIN.")
+                }
+                else -> error("Unexpected pairing reply from partner's phone.")
+            }
+        } finally {
+            sessionKeys.wipe()
+        }
+    }
+
+    internal suspend fun executeHostPqPairingForTest(
+        hello: JSONObject,
+        reader: BufferedReader,
+        writer: PrintWriter,
+        hostIdentity: WifiHostIdentity,
+        session: WifiPairingSession,
+        pairingInviteProvider: suspend () -> String,
+        onHostPairedWithJoiner: suspend (String, String, String, String) -> Unit
+    ) {
+        synchronized(pairingLock) {
+            _state.update { it.copy(pairingSession = session) }
+        }
+        handlePinPairingHandshake(
+            hello = hello,
+            reader = reader,
+            writer = writer,
+            hostIdentity = hostIdentity,
+            pairingInviteProvider = pairingInviteProvider,
+            onHostPairedWithJoiner = onHostPairedWithJoiner
+        )
     }
 
     /**
