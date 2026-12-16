@@ -1,0 +1,6 @@
+{
+  "name": "OurSafe",
+  "description": "An offline-first encrypted shared vault for couples that syncs privately over your shared home Wi-Fi, Bluetooth, or encrypted QR codes.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
